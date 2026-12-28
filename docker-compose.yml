@@ -46,7 +46,7 @@ services:
       - ./config/arivien.yml:/config/arivien.yml:ro
       - arivien-data:/data
     ports:
-      - "8080:8080"            # Arivien dashboard
+      - "${ARIVIEN_DASHBOARD_PORT:-8080}:8080"            # Arivien dashboard
 
   # Publishes fake Frigate messages so the engine, tower and alerts can be
   # demonstrated without cameras.
@@ -56,6 +56,8 @@ services:
     depends_on: [mosquitto, arivien]
     env_file: .env
     command: ["arivien-simulate", "--host", "mosquitto", "--loop"]
+    healthcheck:
+      disable: true
 
 volumes:
   mosquitto-data:
