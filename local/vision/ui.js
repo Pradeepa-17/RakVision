@@ -119,7 +119,7 @@ pages.camera=slot=>{slot=+slot;const c=cam(slot);if(!c)return{el:h('p.empty','Th
     h('section',h('h2','Areas'),areas,sketch,h('div.row',{style:'margin-top:12px'},add,ign,clear)),
     h('section',h('h2','Ask about this picture'),ask,ans,h('small','Answers are written by AI and can be wrong.')),
     h('section',h('h2','Camera'),whoRow,h('label.field',h('span','Record'),rec),h('label.field',h('span','Name'),name),facts,
-      h('div.row',{style:'margin-top:12px'},h('button.risk',{onclick:async()=>{if(await sure('Remove '+cam(slot).name+'?','It stops being watched. Its recordings stay until they are deleted.','Remove camera')){await post('/api/cameras/'+slot,null,'DELETE').catch(oops);location.hash='live'}}},'Remove camera'))));
+      h('div.row',{style:'margin-top:12px'},h('button.risk',{onclick:async()=>{if(await sure('Remove '+cam(slot).name+'?','It stops being watched. Its recordings stay until they are deleted.','Remove camera')){await post('/api/cameras/'+slot,null,'DELETE');stopBrowserStream(slot);location.hash='live'}}},'Remove camera'))));
   show();
   return{wide:true,el:h('div.one',h('div.stage',h('div.head',{style:'margin:0'},title,h('a.btn',{href:'#live'},ico('back'),'All cameras')),warn,f.root),panel),
     tick(){const c=cam(slot);if(!c)return;f.update(c);title.textContent=c.name;list(c);who.checked=c.people;whoRow.hidden=!S.knows;warn.hidden=!c.warning;warn.textContent=c.warning;facts.textContent=c.source+(c.size?', '+c.size[0]+' × '+c.size[1]:'')+(c.online?', '+c.fps+' checks a second':'');if(!pending)show()},
@@ -290,9 +290,60 @@ function showNtfy(p){const test=h('button.main',{onclick:async()=>{test.disabled
 function pairTelegram(p){const d=dialog(false,h('h2','Send this to your bot'),h('p','Open ',h('b','@'+p.pairing.bot),' in Telegram, press Start, then send exactly:'),h('p',{style:'margin:14px 0;font-size:20px'},h('span.mono',p.pairing.text)),h('p.dim.wait','Waiting for your message…'),h('div.end',h('button',{onclick:shutPhone},'Close')));
   const t=setInterval(async()=>{const n=await get('/api/phone').catch(()=>null);if(n?.on){clearInterval(t);toast('Your phone is connected.');shutPhone()}},1500);d.onclose=()=>clearInterval(t)}
 
+/* ---------------- browser webcam streaming */
+const browserStreams=new Map();
+function stopBrowserStream(slot){
+  const item=browserStreams.get(slot);
+  if(item)item.stop();
+}
+function startBrowserStream(slot,stream){
+  const video=document.createElement('video');
+  video.muted=true;video.playsInline=true;video.srcObject=stream;
+  const canvas=document.createElement('canvas');
+  const ctx=canvas.getContext('2d');
+  let stopped=false,busy=false,timer=null;
+  const stop=()=>{
+    if(stopped)return;
+    stopped=true;clearTimeout(timer);
+    stream.getTracks().forEach(t=>t.stop());
+    video.srcObject=null;
+    if(browserStreams.get(slot)?.stop===stop)browserStreams.delete(slot);
+  };
+  browserStreams.set(slot,{stop});
+  async function send(){
+    if(stopped)return;
+    try{
+      if(video.readyState>=2&&video.videoWidth&&!busy){
+        busy=true;
+        const scale=Math.min(1,1280/video.videoWidth);
+        canvas.width=Math.round(video.videoWidth*scale);
+        canvas.height=Math.round(video.videoHeight*scale);
+        ctx.drawImage(video,0,0,canvas.width,canvas.height);
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.72));
+        if(!blob)throw Error('Could not capture a webcam frame.');
+        const r=await fetch('/api/cameras/'+slot+'/frame',{
+          method:'POST',
+          headers:{'Content-Type':'image/jpeg','X-Arivien-Action':'1'},
+          body:blob
+        });
+        if(!r.ok)throw Error('Webcam upload failed ('+r.status+').');
+        busy=false;
+      }
+    }catch(e){
+      busy=false;
+      toast(e.message);
+      stop();
+      return;
+    }
+    timer=setTimeout(send,200);
+  }
+  video.play().then(send).catch(e=>{toast('Could not start webcam video: '+e.message);stop()});
+  return stop;
+}
+
 /* ---------------- add camera */
-function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('div.end'),tabs=h('div.tabs',{role:'tablist'});let timer=null,brands=[];
-  const T={find:'Find cameras',ip:'Enter an address',webcam:'Webcam',ha:'Home Assistant'},open=(k,...a)=>{clearInterval(timer);err.textContent='';for(const b of tabs.children)b.setAttribute('aria-selected',b.dataset.k===k);views[k](...a)};
+function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('div.end'),tabs=h('div.tabs',{role:'tablist'});let timer=null,brands=[],webcamStream=null,keepWebcam=false,activeTab='';
+  const T={find:'Find cameras',ip:'Enter an address',webcam:'Browser webcam',ha:'Home Assistant'},open=(k,...a)=>{activeTab=k;clearInterval(timer);err.textContent='';for(const b of tabs.children)b.setAttribute('aria-selected',b.dataset.k===k);body.dataset.cameraTab=k;views[k](...a)};
   tabs.append(...Object.entries(T).map(([k,t])=>h('button',{type:'button',role:'tab',onclick:()=>open(k)},t)));[...tabs.children].forEach((b,i)=>b.dataset.k=Object.keys(T)[i]);
   const cancel=()=>h('button',{type:'button',onclick:shut},'Cancel'),finish=async slot=>{shut();await tick();location.hash=slot?'camera/'+slot:'live'};
   const form=(kids,label,run)=>{const b=h('button.main',label);body.replaceChildren(h('form',{onsubmit:async e=>{e.preventDefault();b.disabled=true;err.textContent='';try{await run(b)}catch(x){err.textContent=x.message}b.disabled=false}},...kids,err,h('div.end',cancel(),b)))};
@@ -303,8 +354,8 @@ function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('di
     form([h('p',{style:'margin-bottom:12px'},streams.length+' cameras found. Choose which to add.'),h('div.found',rows.map(([s,c,n])=>h('div',c,h('span',n),s.size?h('small',s.size[0]+' × '+s.size[1]):null)))],'Add cameras',async()=>{for(const [s,c,n] of rows)if(c.checked){await post('/api/cameras',{offer:s.offer,name:n.value});c.checked=false}finish()})};
   const views={
     async find(){const list=h('div.found'),say=h('p.dim.wait',{style:'margin-bottom:14px'},'Looking for cameras on this network…');body.replaceChildren(say,list,err,h('div.end',cancel()));
-      try{await post('/api/find')}catch(e){err.textContent=e.message;return}
-      timer=setInterval(async()=>{if(!body.isConnected)return clearInterval(timer);const j=await get('/api/find').catch(()=>null);if(!j||j.running)return;clearInterval(timer);brands=j.brands;say.className='dim';
+      try{await post('/api/find')}catch(e){if(activeTab==='find')err.textContent=e.message;return}if(activeTab!=='find')return;
+      timer=setInterval(async()=>{if(!body.isConnected)return clearInterval(timer);const j=await get('/api/find').catch(()=>null);if(activeTab!=='find')return clearInterval(timer);if(!j||j.running)return;clearInterval(timer);brands=j.brands;say.className='dim';
         say.textContent=j.rows.length?(j.rows.length===1?'One device':j.rows.length+' devices')+' found.':'No camera answered. Check that it is on the same network, or enter its address yourself. Handbook C9 has more help.';
         list.replaceChildren(...j.rows.map(r=>h('div',h('span',h('b',r.name||'Camera or recorder'),h('small',r.host)),r.added?h('small','Already added'):h('button',{onclick:()=>open('ip',r)},'Connect'))))},600)},
     async ip(r={}){if(!brands.length)brands=(await get('/api/find').catch(()=>({brands:[]}))).brands;const f={},make=h('select',h('option',{value:''},'Not sure, find out'),brands.map(([v,t])=>h('option',{value:v},t))),sharp=h('select',h('option',{value:''},'Smooth: light, best for many cameras'),h('option',{value:'1'},'Sharp: sees further, needs more power'));make.value=r.onvif?'':r.brand||'';
@@ -313,9 +364,33 @@ function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('di
         h('div.pair',h('label.field',h('span','Make'),make),field(f,'channel','Channel on a recorder',{type:'number',min:1,max:64,value:1})),h('label.field',h('span','Picture'),sharp),named(f,r.name||''),h('details',{style:'margin-bottom:12px'},h('summary','I have the video address (RTSP or HTTP)'),h('div',{style:'margin-top:10px'},url))],'Connect',async b=>{
         if(f.url.value.trim())return finish((await post('/api/cameras',{url:f.url.value,name:f.name.value})).slot);if(!f.host.value.trim())throw Error('Enter the address of the camera.');b.textContent='Connecting…';
         try{await choose((await post('/api/find/connect',{host:f.host.value,user:f.user.value,password:f.password.value,brand:make.value,channel:+f.channel.value,sharp:!!sharp.value})).streams,f.name.value)}finally{b.textContent='Connect'}})},
-    webcam(){const f={};form([named(f),field(f,'index','Webcam number',{type:'number',min:0,max:9,value:0},'0 is the built-in one. Try 1 or 2 for a USB camera.')],'Add webcam',async()=>finish((await post('/api/cameras',{kind:'webcam',index:+f.index.value,name:f.name.value})).slot))},
+    async webcam(){
+      body.replaceChildren(h('p.dim','Requesting permission to use your laptop camera…'),err,h('div.end',cancel()));
+      if(!navigator.mediaDevices?.getUserMedia){
+        err.textContent='Camera access is unavailable. Open Arivien Vision using its secure HTTPS forwarded port in your browser.';
+        return;
+      }
+      try{
+        webcamStream=await navigator.mediaDevices.getUserMedia({
+          video:{width:{ideal:1280},height:{ideal:720}},audio:false
+        });
+        const f={},preview=h('video',{autoplay:true,muted:true,playsInline:true,style:'width:100%;max-height:280px;object-fit:contain;background:#111;border-radius:10px'});
+        preview.srcObject=webcamStream;
+        await preview.play();
+        form([named(f),h('p.dim','Live preview from your laptop camera. Keep this browser tab open while Arivien Vision is using it.'),preview],
+          'Add browser webcam',async()=>{
+            const result=await post('/api/cameras',{kind:'browser',name:f.name.value});
+            keepWebcam=true;
+            startBrowserStream(result.slot,webcamStream);
+            finish(result.slot);
+          });
+      }catch(e){
+        err.textContent=e.name==='NotAllowedError'?'Camera permission was denied. Allow camera access in your browser and try again.':e.message||'Could not access the laptop camera.';
+        body.replaceChildren(h('p.dim','Arivien Vision needs permission to use your laptop camera.'),err,h('div.end',cancel()));
+      }
+    },
     ha(){const f={};form([h('p.dim',{style:'margin-bottom:14px'},'For cameras without a video address, such as Ring, Nest or Arlo. Add them to Home Assistant first.'),field(f,'url','Home Assistant address',{value:'http://homeassistant.local:8123'}),field(f,'token','Long-lived access token',{type:'password'},'In Home Assistant: your profile, Security, Long-lived access tokens.')],'Show cameras',async()=>choose((await post('/api/find/ha',{url:f.url.value,token:f.token.value,what:'camera'})).streams))}};
-  dialog(false,h('h2','Add camera'),tabs,body).addEventListener('close',()=>clearInterval(timer),{once:true});open('find')}
+  dialog(false,h('h2','Add camera'),tabs,body).addEventListener('close',()=>{clearInterval(timer);if(webcamStream&&!keepWebcam)webcamStream.getTracks().forEach(t=>t.stop())},{once:true});open('find')}
 let asked=false;
 function welcome(){asked=true;const c=sites('home'),n=h('input',{maxLength:60,placeholder:'Sharma Residence, Main Street Shop'});dialog(false,h('form',{onsubmit:async e=>{e.preventDefault();await post('/api/settings',{site:c.querySelector(':checked').value,place:n.value}).catch(oops);await tick();if(S.phone?.on)shut();else connectPhone()}},h('h2','Welcome to Arivien Vision'),h('p.dim','Where will you use it? You can change this later in Settings.'),c,h('label.field',h('span','Name of this place'),n),h('div.end',h('button.main','Continue')))).oncancel=e=>e.preventDefault()}
 
@@ -325,7 +400,7 @@ function go(force){const [p,...a]=(location.hash.slice(1)||'live').split('/'),ke
 let busy=false,told=null,ringing=false,akey='';
 function headline(t,c){const e=$('#status');if(e.textContent!==t)e.textContent=t;e.className=c}
 function asks(){const k=JSON.stringify(S.asks.map(a=>[a.door,a.at,a.others]));if(k===akey)return;const more=S.asks.length&&akey!=='';akey=k;
-  $('#asks').replaceChildren(...S.asks.map(a=>{const b=h('button.go',{onclick:async()=>{b.disabled=true;await openDoor(a.door,a.title);tick()}},'Unlock');return h('div.ask',ico('doors'),h('div',h('b',a.name+' is at '+a.title),h('span',a.others?'Not alone: '+a.others+' more. Look at the camera first.':'Unlock only if you expect them.')),b,h('button',{onclick:()=>post('/api/doors/'+a.door+'/dismiss').then(tick)},'Not now'))}));if(more&&audio)beep()}
+  $('#asks').replaceChildren(...S.asks.map(a=>{const b=h('button.go',{onclick:async()=>{b.disabled=true;await openDoor(a.door,a.title);tick()}},'Unlock');return h('div.ask',ico('doors'),h('div',h('b',a.name+' is at '+a.title),h('span',a.others?'Not alone: '+a.others+' more. Look at the camera first.':'Unlock only if you expect them.')),b,h('button',{onclick:()=>post('/api/doors/'+a.door+'/dismiss').then(tick)},'Not now'))}));/* Door requests do not sound; only unknown-person alerts do. */}
 const time=()=>$('#clock').textContent=new Date().toLocaleString([], {weekday:'long',day:'numeric',month:'long',hour:'numeric',minute:'2-digit'});time();setInterval(time,5000);
 async function tick(){if(busy)return;busy=true;try{S=await get('/api/state');news();
     const on=S.cameras.filter(c=>c.online).length,bad=!S.engine?'Alert engine is not running':!S.detecting?'Detection has stopped':on<S.cameras.length?(S.cameras.length-on)+(S.cameras.length-on===1?' camera':' cameras')+' without a picture':'',H=S.health;
@@ -333,7 +408,7 @@ async function tick(){if(busy)return;busy=true;try{S=await get('/api/state');new
     const nh=$('#n-health');nh.hidden=!(H.bad+H.warn);nh.textContent=H.bad+H.warn;nh.className='count'+(H.bad?'':' warn');
     $('#place').textContent=S.place||'Arivien Vision';const tp=$('#t-phone');tp.hidden=false;tp.className=S.phone.on?S.phone.ok?'':'bad':'none';tp.lastElementChild.textContent=S.phone.on?S.phone.ok?'Phone connected':'Phone not reached':'Connect a phone';
     $('#nav-people').hidden=S.site==='public';$('#nav-report').hidden=S.site!=='work';asks();
-    const open=S.active.filter(a=>!a.acked),b=$('#banner'),a=open.find(x=>x.severity==='critical')||open[0];b.hidden=!a;ringing=!!a;$('#n-alerts').hidden=!open.length;$('#n-alerts').textContent=open.length;
+    const open=S.active.filter(a=>!a.acked),b=$('#banner'),a=open.find(x=>x.severity==='critical')||open[0];b.hidden=!a;ringing=open.some(x=>/^Unknown person\b/i.test(x.what||''));$('#n-alerts').hidden=!open.length;$('#n-alerts').textContent=open.length;
     if(a){b.children[1].children[0].textContent=a.what;b.children[1].children[1].textContent=a.camera+', '+clock(a.started)+(open.length>1?' and '+(open.length-1)+' more':'');$('#b-show').hidden=!a.slot;const pic=b.children[0];pic.hidden=!a.snapshot;if(a.snapshot&&!pic.src.endsWith(a.snapshot))pic.src='/snapshots/'+a.snapshot;$('#b-show').onclick=()=>location.hash='camera/'+a.slot}
     document.title=a?'Alert: '+a.what:'Arivien Vision';if(S.site===null&&!asked)welcome();shown?.tick?.()}
   catch(e){headline('Arivien has stopped. Start it with start.bat','bad');S.cameras.forEach(c=>c.online=false);shown?.tick?.();if(!(e instanceof TypeError))console.error(e)}busy=false}

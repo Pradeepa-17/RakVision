@@ -60,6 +60,11 @@ lock = threading.RLock()
 sent = {}
 watch = dict(ok=True, beat=time.time())  # is detection really running?
 bus = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="arivien-vision")
+if os.environ.get("MQTT_USER"):
+    bus.username_pw_set(
+        os.environ["MQTT_USER"],
+        os.environ.get("MQTT_PASSWORD", "")
+    )
 bus.will_set("frigate/available", "offline", qos=1, retain=True)
 
 
@@ -257,7 +262,10 @@ class Camera:
         self.every, self.before = 0.2, time.time()  # seconds between checks
         self.tracker, self.last, self.stop = Tracker(), 0, threading.Event()
         self.recorder = Recorder(self, clips)
-        threading.Thread(target=self.read, daemon=True).start()
+        if self.source == "browser":
+            self.error = "Waiting for browser webcam…"
+        else:
+            threading.Thread(target=self.read, daemon=True).start()
 
     def saved(self):
         return dict(slot=self.slot, name=self.name, source=vault.lock(self.source), areas=[dict(a.c, id=a.id) for a in self.areas],
@@ -287,7 +295,8 @@ class Camera:
 
     def open(self):
         if isinstance(self.source, int):
-            cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+            backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_V4L2
+            cap = cv2.VideoCapture(self.source, backend)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             if not cap.isOpened():
@@ -423,8 +432,9 @@ class Camera:
         self.before, self.fps = t, 1 / max(self.every, 1e-3)
 
     def public(self):
-        return dict(slot=self.slot, name=self.name, kind="webcam" if isinstance(self.source, int) else "cctv",
-                    source="Webcam" if isinstance(self.source, int) else "Home Assistant" if self.source.startswith("ha:") else mask_url(self.source),
+        browser = self.source == "browser"
+        return dict(slot=self.slot, name=self.name, kind="webcam" if browser or isinstance(self.source, int) else "cctv",
+                    source="Browser webcam" if browser else "Webcam" if isinstance(self.source, int) else "Home Assistant" if self.source.startswith("ha:") else mask_url(self.source),
                     code=self.code if not self.live() else "D2" if self.fails >= 20 else None,
                     areas=[dict(a.c, id=a.id, guarding=a.guarding(), now=a.now if self.live() else {}, why=a.why,
                                 alert=bool(a.bad["person"] or a.bad["thing"]), today=today(self.slot, a.id)) for a in self.areas],
@@ -705,6 +715,39 @@ def frame(slot):
         "Cache-Control": "no-store", "X-Objects": base64.b64encode(json.dumps(objs).encode()).decode()})
 
 
+@web.post("/api/cameras/<int:slot>/frame")
+def browser_frame(slot):
+    """Receive a JPEG captured by the user's browser webcam."""
+    c = cameras.get(slot)
+    if not c or c.source != "browser":
+        abort(404)
+
+    if request.mimetype != "image/jpeg":
+        return jsonify(error="Expected a JPEG webcam frame."), 415
+
+    data = request.get_data(cache=False)
+    if not data or len(data) > 2 * 1024 * 1024:
+        return jsonify(error="The webcam frame is empty or too large."), 413
+
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return jsonify(error="The browser sent an invalid JPEG frame."), 400
+
+    h, w = img.shape[:2]
+    if w > 1920 or h > 1080 or w * h > 2073600:
+        return jsonify(error="The webcam frame dimensions are too large."), 400
+
+    with lock:
+        if cameras.get(slot) is not c or c.stop.is_set():
+            abort(404)
+        c.frame = img
+        c.frame_no += 1
+        c.last = time.time()
+        c.online, c.error, c.code = True, "", None
+
+    return jsonify(ok=True)
+
+
 @web.get("/snapshots/<name>")
 def snapshot(name):
     return send_from_directory(SNAPS, name)
@@ -718,6 +761,8 @@ def add():
         source = offers.get(str(d["offer"]))
         if not source:
             return jsonify(error="That took too long. Search again."), 400
+    elif d.get("kind") == "browser":
+        source = "browser"
     elif d.get("kind") == "webcam":
         source = int(d.get("index", 0))
         if not 0 <= source <= 9:
@@ -1491,7 +1536,10 @@ if __name__ == "__main__":
     for job in (name_loop, describe_loop, know_loop, seek_loop, entry_loop):
         threading.Thread(target=job, daemon=True).start()
     load_cameras()
-    bus.connect_async("127.0.0.1", 1883)
+    bus.connect_async(
+        os.environ.get("MQTT_HOST", "172.19.0.2"),
+        int(os.environ.get("MQTT_PORT", "1883"))
+    )
     bus.loop_start()
     threading.Thread(target=detect_loop, args=(detector,), daemon=True).start()
     threading.Thread(target=engine_loop, daemon=True).start()
